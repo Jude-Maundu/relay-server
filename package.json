@@ -1,0 +1,18 @@
+{
+  "name": "two-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "In-memory encrypted media relay for Two",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "express": "^5.1.0"
+  }
+}
