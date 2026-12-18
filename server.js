@@ -1,8 +1,10 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const http = require('node:http');
 require('dotenv').config();
 const express = require('express');
+const { WebSocket, WebSocketServer } = require('ws');
 
 const DEFAULT_MAX_BLOB_SIZE = 100 * 1024 * 1024;
 const DEFAULT_MAX_PENDING = 100;
@@ -52,7 +54,10 @@ function createRelay(options = {}) {
     'TTL_HOURS',
   ) * 60 * 60 * 1000;
   const boxes = new Map();
+  const presence = new Map();
+  const sockets = new Map();
   const app = express();
+  let wss = null;
 
   app.disable('x-powered-by');
   app.get('/', (_req, res) => {
@@ -93,6 +98,10 @@ function createRelay(options = {}) {
         createdAt: Date.now(),
       });
       res.set('X-Box-Id', id);
+      const recipientSocket = sockets.get(recipient);
+      if (recipientSocket && recipientSocket.readyState === WebSocket.OPEN) {
+        recipientSocket.send(JSON.stringify({ type: 'box_available', boxId: id }));
+      }
       return res.status(201).end();
     },
   );
@@ -101,6 +110,14 @@ function createRelay(options = {}) {
     const userId = req.get('X-User');
     if (!validUserId(userId)) {
       return res.status(400).json({ error: 'Valid X-User header is required' });
+    }
+    presence.set(userId, Date.now());
+    const partnerId = req.get('X-Partner');
+    if (validUserId(partnerId)) {
+      const lastSeen = presence.get(partnerId);
+      if (lastSeen !== undefined) {
+        res.set('X-Partner-Last-Seen', String(lastSeen));
+      }
     }
     const ids = [];
     for (const [id, box] of boxes) {
@@ -157,16 +174,82 @@ function createRelay(options = {}) {
         boxes.delete(id);
       }
     }
+    const presenceCutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    for (const [userId, lastSeen] of presence) {
+      if (lastSeen < presenceCutoff) presence.delete(userId);
+    }
   }, SWEEP_INTERVAL_MS);
   sweep.unref();
+
+  function attachServer(httpServer) {
+    wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+    wss.on('connection', (ws, req) => {
+      const supplied = req.headers['x-auth'] ?? '';
+      if (typeof supplied !== 'string' || !safeEqual(supplied, authToken)) {
+        ws.close(4401, 'Unauthorized');
+        return;
+      }
+      const url = new URL(req.url ?? '/ws', 'http://localhost');
+      const userId = req.headers['x-user'] ?? url.searchParams.get('userId') ?? '';
+      if (!validUserId(userId)) {
+        ws.close(4400, 'Valid userId is required');
+        return;
+      }
+      sockets.set(userId, ws);
+      presence.set(userId, Date.now());
+
+      ws.on('message', (raw) => {
+        presence.set(userId, Date.now());
+        let msg;
+        try {
+          msg = JSON.parse(String(raw));
+        } catch {
+          return;
+        }
+        if (!msg || typeof msg !== 'object') return;
+        const recipient = msg.to;
+        if (!validUserId(recipient) || typeof msg.type !== 'string') return;
+        const target = sockets.get(recipient);
+        if (target && target.readyState === WebSocket.OPEN) {
+          target.send(JSON.stringify({
+            from: userId,
+            type: msg.type,
+            payload: msg.payload ?? null,
+          }));
+        }
+      });
+
+      ws.on('close', () => {
+        if (sockets.get(userId) === ws) {
+          sockets.delete(userId);
+        }
+      });
+    });
+    return wss;
+  }
 
   return {
     app,
     boxes,
+    presence,
+    sockets,
+    attachServer,
     dispose() {
       clearInterval(sweep);
+      for (const ws of sockets.values()) {
+        try {
+          ws.close();
+        } catch {}
+      }
+      sockets.clear();
+      if (wss) {
+        try {
+          wss.close();
+        } catch {}
+      }
       for (const box of boxes.values()) box.ciphertext.fill(0);
       boxes.clear();
+      presence.clear();
     },
   };
 }
@@ -175,7 +258,9 @@ if (require.main === module) {
   const relay = createRelay();
   const port = positiveInteger(process.env.PORT, 8080, 'PORT');
   const host = process.env.HOST ?? '0.0.0.0';
-  const server = relay.app.listen(port, host, () => {
+  const server = http.createServer(relay.app);
+  relay.attachServer(server);
+  server.listen(port, host, () => {
     console.log(`Two relay listening on ${host}:${port}`);
   });
   let stopping = false;

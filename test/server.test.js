@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { after, before, test } = require('node:test');
 const { createRelay } = require('../server');
+const { WebSocket } = require('ws');
 
 const token = 'test-secret-token-with-at-least-thirty-two-characters';
 let relay;
@@ -12,6 +13,7 @@ let baseUrl;
 before(async () => {
   relay = createRelay({ authToken: token, maxPending: 1, maxBlobSize: 64 });
   server = relay.app.listen(0, '127.0.0.1');
+  relay.attachServer(server);
   await new Promise((resolve) => server.once('listening', resolve));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
 });
@@ -110,4 +112,33 @@ test('enforces global pending quota and size limit', async () => {
     body: Buffer.alloc(65),
   });
   assert.equal(oversized.status, 413);
+});
+
+test('relays WebSocket signaling messages between paired users', async () => {
+  const wsUrl = baseUrl.replace('http://', 'ws://') + '/ws';
+  const alice = new WebSocket(`${wsUrl}?userId=alice`, { headers: auth() });
+  const bob = new WebSocket(`${wsUrl}?userId=bob`, { headers: auth() });
+
+  await Promise.all([
+    new Promise((resolve) => alice.once('open', resolve)),
+    new Promise((resolve) => bob.once('open', resolve)),
+  ]);
+
+  const received = new Promise((resolve) => {
+    bob.once('message', (data) => resolve(JSON.parse(String(data))));
+  });
+
+  alice.send(JSON.stringify({
+    to: 'bob',
+    type: 'call_offer',
+    payload: { sdp: 'encrypted-sdp' },
+  }));
+
+  const msg = await received;
+  assert.equal(msg.from, 'alice');
+  assert.equal(msg.type, 'call_offer');
+  assert.deepEqual(msg.payload, { sdp: 'encrypted-sdp' });
+
+  alice.close();
+  bob.close();
 });
